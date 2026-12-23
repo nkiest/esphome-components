@@ -116,6 +116,19 @@ void MitsubishiUART::control(const climate::ClimateCall &call) {
      every time.
   */
 
+  // Without a mode in the call, leave the heat pump's power alone if it's off, or if we haven't heard from it since boot.
+  // Until its first settings report `mode` is only a guess (OFF by default, or a restored HEAT_COOL), and sending it
+  // could turn a running heat pump off, or a stopped one on.
+  const bool mode_known = itp_sys_state_.check_heatpump_cache<SettingsGetResponsePacket>(UINT32_MAX).has_value();
+  if (!call.get_mode().has_value() && (mode == climate::CLIMATE_MODE_OFF || !mode_known)) {
+    // The mode decides which setpoint to send, so that leaves the fan
+    if (call.has_custom_fan_mode() || call.get_fan_mode().has_value()) {
+      heatpump_.send_command(cmd);
+    }
+    do_publish_();
+    return;
+  }
+
   switch (mode) {
     case climate::CLIMATE_MODE_HEAT_COOL:
       // If we've just changed to (or already were in) HEAT_COOL and the
