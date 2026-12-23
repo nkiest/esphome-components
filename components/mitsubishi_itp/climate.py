@@ -136,7 +136,7 @@ async def to_code(config):
     try:
         cg.add_library(
             name="itp-packet",
-            repository="https://github.com/muart-group/itp-packet.git#v2",
+            repository="https://github.com/nkiest/itp-packet.git#8ce494e724f38994ac8b7a499472f1d042d3f31a",
             version="v2", # This doesn't appear to do anything, but is required
         )
     except ValueError as e:
