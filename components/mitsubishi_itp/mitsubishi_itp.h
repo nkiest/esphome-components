@@ -37,6 +37,10 @@ inline bool is_same_half_degree(const float a, const float b) { return std::roun
 // Enhanced thermostats report humidity about every 2 minutes; after 10 without a report, clear it
 const uint32_t MITP_HUMIDITY_TIMEOUT_MS = 600000;
 
+// How often, and how far apart, the heat pump is told again to use its own sensor
+const uint8_t INTERNAL_TEMPERATURE_REPEATS = 2;
+const uint32_t INTERNAL_TEMPERATURE_REPEAT_MS = 30000;
+
 inline constexpr char TEMPERATURE_SOURCE_INTERNAL[] = "Internal";
 inline constexpr char TEMPERATURE_SOURCE_THERMOSTAT[] = "Thermostat";
 
@@ -348,6 +352,12 @@ class MitsubishiUART : public PollingComponent, public climate::Climate, public 
       420000;  // 7min default, some heat pumps revert on their own after 10min, some ~60seconds
   uint32_t temperature_source_echo_ms_ = 0;              // 0 = off by default
   uint32_t temperature_source_echo_last_timestamp_ = 0;  // Timestamp of last sent temperature
+
+  // Tells the heat pump to use its own sensor. That's repeated, as the library doesn't tell us whether it got through.
+  void use_internal_temperature_();
+  bool internal_temperature_wanted_ = false;  // Until a temperature is sent
+  uint8_t internal_temperature_repeats_left_ = 0;
+  uint32_t internal_temperature_sent_at_ = 0;  // From millis()
 
   uint32_t humidity_timestamp_ = 0;  // From millis(), last humidity report from the thermostat
 

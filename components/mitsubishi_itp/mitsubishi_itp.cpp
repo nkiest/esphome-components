@@ -105,6 +105,15 @@ void MitsubishiUART::loop() {
     thermostat_->loop();
   }
 
+  if (internal_temperature_repeats_left_ > 0 &&
+      millis() - internal_temperature_sent_at_ >= INTERNAL_TEMPERATURE_REPEAT_MS) {
+    internal_temperature_sent_at_ = millis();
+    // Without room in the queue, try again next time
+    if (heatpump_.use_internal_temperature()) {
+      internal_temperature_repeats_left_--;
+    }
+  }
+
   // If we're not on timeout and not on Internal
   if (!temperature_source_timeout_ && selected_temperature_source_ != TEMPERATURE_SOURCE_INTERNAL) {
     // if it's been too long since we got a report for our current selected source
@@ -117,7 +126,7 @@ void MitsubishiUART::loop() {
       alert_listeners_internal_temp_(true);
       temperature_source_timeout_ = true;
       // Send a packet to the heat pump to tell it to switch to internal temperature sensing
-      heatpump_.use_internal_temperature();
+      use_internal_temperature_();
     } else if (temperature_source_echo_ms_ > 0 &&
                millis() - temperature_source_echo_last_timestamp_ > temperature_source_echo_ms_) {
       // If we haven't timed out, and an echo is set, check and send the last temperature for the selected source
@@ -222,6 +231,11 @@ void MitsubishiUART::check_heatpump_connection_() {
   for (auto *listener : listeners_) {
     listener->heatpump_connected(connected);
   }
+
+  // It may have missed that it should use its own sensor
+  if (connected && internal_temperature_wanted_) {
+    use_internal_temperature_();
+  }
 }
 
 // Copies the remembered setpoints to the published targets. NAN tells Home Assistant there's no target.
@@ -247,17 +261,28 @@ void MitsubishiUART::do_publish_() {
   save_preferences_();
 }
 
+void MitsubishiUART::use_internal_temperature_() {
+  heatpump_.use_internal_temperature();
+  internal_temperature_wanted_ = true;
+  internal_temperature_repeats_left_ = INTERNAL_TEMPERATURE_REPEATS;
+  internal_temperature_sent_at_ = millis();
+}
+
 bool MitsubishiUART::select_temperature_source(const std::string &state) {
   selected_temperature_source_ = state;
+  // The new source gets its own timeout, also when the last one had timed out
+  temperature_source_timeout_ = false;
 
   // If we've switched to internal, let the HP know right away
   if (TEMPERATURE_SOURCE_INTERNAL == state) {
     alert_listeners_internal_temp_(true);
-    heatpump_.use_internal_temperature();
+    use_internal_temperature_();
   } else {
     // If we have a fresh temperature already, go ahead and send it immediately.
     if (millis() - temperature_reports_[selected_temperature_source_].timestamp < temperature_source_timeout_ms_ &&
         !isnan(temperature_reports_[selected_temperature_source_].temperature)) {
+      internal_temperature_wanted_ = false;
+      internal_temperature_repeats_left_ = 0;
       heatpump_.set_remote_temperature(temperature_reports_[selected_temperature_source_].temperature);
       alert_listeners_internal_temp_(false);
     } else {
@@ -294,6 +319,8 @@ void MitsubishiUART::temperature_source_report(const std::string &temperature_so
   if (selected_temperature_source_ == temperature_source) {
     // Reset the timeout for received temperature
     temperature_source_timeout_ = false;
+    internal_temperature_wanted_ = false;
+    internal_temperature_repeats_left_ = 0;
 
     // Tell the heat pump about the temperature asap, but don't worry about setting it locally, the next update() will
     // get it
