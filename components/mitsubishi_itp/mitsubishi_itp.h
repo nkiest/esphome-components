@@ -27,6 +27,12 @@ const uint8_t MITP_MAX_TEMP = 31;  // Degrees C
 const float MITP_TEMPERATURE_STEP = 0.5;
 // Minimum low/high setpoint gap in HEAT_COOL, where it's the deadband for MITP's own heat/cool changeover
 const float MITP_HEAT_COOL_MIN_SETPOINT_GAP = 2.0;  // Degrees C
+// Closer than this, or inverted, the changeover would never come to rest. Only reports can bring the setpoints so close.
+// (A thermostat may use a gap in between, which is fine.)
+const float MITP_HEAT_COOL_UNSTABLE_SETPOINT_GAP = 1.0;  // Degrees C
+
+// Setpoints go to the heat pump and to a thermostat in half degrees, so that's how they come back
+inline bool is_same_half_degree(const float a, const float b) { return std::round(a * 2.0f) == std::round(b * 2.0f); }
 
 // Enhanced thermostats report humidity about every 2 minutes; after 10 without a report, clear it
 const uint32_t MITP_HUMIDITY_TIMEOUT_MS = 600000;
@@ -176,6 +182,7 @@ class MitsubishiUART : public PollingComponent, public climate::Climate, public 
 
   // Thermostat
   void receive_packet(const RemoteTemperatureSetRequestPacket &packet) override;
+  void receive_packet(const SettingsSetRequestPacket &packet) override;
   void receive_packet(const ThermostatSensorStatusPacket &packet) override;
   void receive_packet(const ThermostatStateUploadPacket &packet) override;
 
@@ -224,6 +231,73 @@ class MitsubishiUART : public PollingComponent, public climate::Climate, public 
   float heat_setpoint_{NAN};
   float cool_setpoint_{NAN};
   bool hide_unused_setpoints_ = false;
+  // What was asked for before the first settings report, sent after it. Not after EARLY_MAX_AGE_MS: by then someone else
+  // may have set the heat pump.
+  static constexpr uint32_t EARLY_MAX_AGE_MS = 60000;
+  template<typename T> struct Early {
+    optional<T> value;
+    uint32_t asked_at;
+  };
+  Early<float> early_heat_setpoint_{};
+  Early<float> early_cool_setpoint_{};
+  Early<climate::ClimateMode> early_mode_{};
+  void hold_early_call_(const climate::ClimateCall &call, float old_heat_setpoint, float old_cool_setpoint);
+  void send_early_call_(const SettingsGetResponsePacket &report);
+
+  // The heat pump holds one setpoint, and never reports HEAT_COOL. So when it doesn't take a command in or out of
+  // HEAT_COOL, its report can't put back everything the call changed here. Remember that, to put it back as a whole.
+  struct ClimateState {
+    climate::ClimateMode mode = climate::CLIMATE_MODE_OFF;
+    float heat_setpoint = NAN;
+    float cool_setpoint = NAN;
+  };
+  struct HeatPumpSettings {
+    bool power = false;
+    optional<uint8_t> mode{};              // Empty: any
+    optional<float> target_temperature{};  // Empty: any
+
+    bool matches(const SettingsGetResponsePacket &report) const;
+  };
+  struct SentCall {
+    ClimateState wanted{};     // Shown since this call
+    HeatPumpSettings asked{};  // The command it sent
+  };
+  // Calls whose outcome we haven't seen yet
+  struct OpenCalls {
+    bool heat_cool = false;  // Is one of them in or out of HEAT_COOL? Otherwise the report tells it all.
+    ClimateState before{};        // What goes with `reported`
+    HeatPumpSettings reported{};  // The heat pump's last report
+    std::vector<SentCall> calls{};  // Oldest first, never empty
+    // Set when the heat pump has got as far as an earlier call. The last one's `wanted` is still shown.
+    optional<uint32_t> under_way_since{};
+    // Set while `before` is shown again because of a report. The last command may still get through.
+    optional<uint32_t> undone_at{};
+  };
+  optional<OpenCalls> open_calls_{};
+  static constexpr size_t MAX_OPEN_CALLS = 8;
+  // How long after showing the old state again the last command, or the thermostat's echo of it, may still turn up
+  static constexpr uint32_t LATE_CALL_MS = 30000;
+  // Longer than all attempts of a command, the time it may take to show up, and an update
+  static constexpr uint32_t UNDER_WAY_MS = 20000;
+  void remember_call_(const ClimateState &before, const HeatPumpSettings &asked);
+  void remember_changeover_(uint8_t mode_byte, float target_temperature);
+  optional<ClimateState> call_outcome_(const SettingsGetResponsePacket &report);
+  void show_climate_state_(const ClimateState &state);
+  void tell_thermostat_climate_state_();
+  // Have we just put back the state from before a call in or out of HEAT_COOL?
+  bool may_be_late_() const {
+    return open_calls_.has_value() && open_calls_->heat_cool && open_calls_->undone_at.has_value() &&
+           millis() - *open_calls_->undone_at <= LATE_CALL_MS;
+  }
+  bool is_late_echo_(const ThermostatStateUploadPacket &packet) const;
+  void thermostat_changes_mode_(bool auto_mode);
+  void thermostat_changes_setpoint_(float ClimateState::*setpoint, float from_thermostat);
+  // The state before the first call that is held for the first settings report
+  optional<ClimateState> before_early_call_{};
+
+  // When a climate command was last sent. Right after one, the setpoints can be a mix of the call's and the report's.
+  optional<uint32_t> climate_command_at_{};
+  static constexpr uint32_t CLIMATE_COMMAND_SETTLE_MS = 20000;
 
   // Is the heat pump currently "operating" (versus idle)
   bool operating_ = false;
@@ -280,6 +354,12 @@ class MitsubishiUART : public PollingComponent, public climate::Climate, public 
   // When a call leaves HEAT_COOL's setpoints closer than MITP_HEAT_COOL_MIN_SETPOINT_GAP, decides which one to keep.
   // prev_mode is the mode before the call. Returns true to keep the high (cool) setpoint and move the low one.
   bool heat_cool_keeps_high_setpoint_(climate::ClimateMode prev_mode, bool low_changed, bool high_changed);
+  // Moves the other setpoint, to MITP_HEAT_COOL_MIN_SETPOINT_GAP from this one
+  void separate_heat_cool_setpoints_(bool keep_high);
+  // Would our changeover between heat and cool never come to rest with these setpoints?
+  bool are_setpoints_unstable_() const;
+  // Does an auto-capable thermostat switch between heat and cool, instead of us?
+  bool thermostat_does_changeover_() const;
 
   // Preferences
   void save_preferences_();

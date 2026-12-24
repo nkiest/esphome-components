@@ -174,6 +174,30 @@ void MitsubishiUART::update() {
     publish_on_update_ = true;
   }
 
+  // The report that showed an earlier call can also be the last one, if the heat pump didn't take the rest
+  if (open_calls_.has_value() && open_calls_->under_way_since.has_value() &&
+      millis() - *open_calls_->under_way_since > UNDER_WAY_MS) {
+    open_calls_->under_way_since = {};
+    open_calls_->undone_at = millis();
+    show_climate_state_(open_calls_->before);
+  }
+
+  // is_late_echo_() doesn't get to see an echo that's the same as the last one, but it's in what the thermostat is told
+  if (may_be_late_()) {
+    tell_thermostat_climate_state_();
+  }
+
+  // The heat pump's setpoint can be changed at its own remote too, and end up next to the other one or past it. Then
+  // we'd keep switching between heat and cool, so move the other one. Right after a command it may just be on its way.
+  if (mode == climate::CLIMATE_MODE_HEAT_COOL && are_setpoints_unstable_() && !thermostat_does_changeover_() &&
+      !(climate_command_at_.has_value() && millis() - *climate_command_at_ < CLIMATE_COMMAND_SETTLE_MS)) {
+    const optional<SettingsGetResponsePacket> report =
+        itp_sys_state_.check_heatpump_cache<SettingsGetResponsePacket>(UINT32_MAX);
+    // 0x03 is Cool, also in the i-See (0x0B) and Kumo (0x23) variants
+    separate_heat_cool_setpoints_(report.has_value() && (report->get_mode() & 0x07) == 0x03);
+    publish_on_update_ = true;
+  }
+
   // If any climate values have changed, publish
   if (publish_on_update_) {
     do_publish_();
